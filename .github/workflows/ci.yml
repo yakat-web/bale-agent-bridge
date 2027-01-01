@@ -1,0 +1,23 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+      - name: PHP syntax
+        run: |
+          php -l webhook/bale-webhook.php
+          php -l webhook/bale-config.example.php
+          php -l tests/test_policy.php
+      - name: Policy tests
+        run: php tests/test_policy.php
+      - name: Python compile + unit tests
+        run: |
+          python3 -m py_compile client/bale_api.py client/bale_queue.py \
+            agent/bale_approvals.py agent/bale_fastlane.py \
+            agent/bale_history.py agent/bale_stt.py muse/bale_muse.py
+          python3 -m unittest discover tests -v
