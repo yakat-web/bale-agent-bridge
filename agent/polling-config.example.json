@@ -1,0 +1,19 @@
+{
+  "owner_id": 0,
+  "co_owner_ids": [],
+  "bot_id": 0,
+  "bot_username": "your_bot",
+  "mode": "semi",
+  "allowed_chats": [],
+  "allowed_users": [],
+  "commands": ["ask"],
+  "max_text": 2000,
+  "max_media_bytes": 20971520,
+  "cooldown_secs": 20,
+  "per_10min": 5,
+  "per_day": 20,
+  "global_per_day": 60,
+  "burst_limit": 10,
+  "burst_pause_secs": 1800,
+  "poll_timeout_secs": 25
+}

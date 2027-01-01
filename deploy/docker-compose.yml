@@ -1,0 +1,17 @@
+# No-host polling receiver. Copy polling-config.example.json to
+# ./polling-config.json, fill it in, put BALE_BOT_TOKEN in .env (chmod 600,
+# never commit), then: docker compose up -d
+services:
+  bale-polling:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./polling-config.json:/etc/bale-bridge/polling-config.json:ro
+      - bale-data:/var/lib/bale-bridge
+    # No ports: polling is outbound-only. The operator console, if wanted,
+    # runs separately and reads the same volume.
+volumes:
+  bale-data:

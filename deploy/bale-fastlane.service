@@ -1,0 +1,19 @@
+# Optional fast lane: approval taps, typing, mode-aware notifications.
+# Webhook deployments only (it polls the receiver queue). See deploy/README.md.
+[Unit]
+Description=Bale agent bridge fast lane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bale-bridge
+WorkingDirectory=/opt/bale-agent-bridge
+EnvironmentFile=/etc/bale-bridge/bale-bridge.env
+ExecStart=/usr/bin/python3 agent/bale_fastlane.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

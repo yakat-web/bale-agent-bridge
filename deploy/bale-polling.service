@@ -1,0 +1,23 @@
+# No-host polling receiver as a systemd service (VPS / home server).
+# Install: copy to /etc/systemd/system/, adjust paths/user, then
+#   systemctl daemon-reload && systemctl enable --now bale-polling
+# The bot token goes in the EnvironmentFile (chmod 600), never in this unit.
+[Unit]
+Description=Bale agent bridge polling receiver (no-host mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bale-bridge
+WorkingDirectory=/opt/bale-agent-bridge
+EnvironmentFile=/etc/bale-bridge/bale-bridge.env
+ExecStart=/usr/bin/python3 agent/bale_polling.py --config /etc/bale-bridge/polling-config.json --data-dir /var/lib/bale-bridge
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bale-bridge
+
+[Install]
+WantedBy=multi-user.target

@@ -38,11 +38,17 @@ blocklist are the cost/abuse guard; tune them before going public.
 
 ## Server or not?
 
-- **Webhook receiver (this repo):** needs any public HTTPS host — shared
-  hosting is enough; no VPS. Instant delivery, policy filtering before the
-  agent wakes, auto-whitelist/access state on the host.
-- **Polling (`getUpdates` from the agent machine):** no server at all. The
-  agent polls Bale directly on a timer; latency = poll interval, and every
-  update (including spam) reaches the agent machine before filtering, so
-  public mode costs more and reacts slower. Fine for `private`, workable for
-  `semi`, not recommended for `public`.
+Full matrix: [SCENARIOS.md](SCENARIOS.md) / [SCENARIOS.fa.md](SCENARIOS.fa.md).
+
+- **Webhook receiver (`webhook/bale-webhook.php`):** needs any public HTTPS
+  host — shared hosting is enough; no VPS. Instant delivery, policy
+  filtering before the agent wakes, auto-whitelist/access state on the host.
+- **Polling, no host (`agent/bale_polling.py`):** no server at all. The
+  agent machine long-polls `getUpdates` outbound (no public IP/domain),
+  applies the identical policy, and queues to the same `queue.jsonl` shape.
+  Every update (including spam) reaches the agent machine before filtering,
+  and the bot token must be available to that process, so: fine for
+  `private`, workable for `semi`, not recommended for `public`. A webhook
+  must not be set on the bot while polling (`getUpdates` returns 409).
+- **VPS/container:** either receiver always-on; systemd units and a Docker
+  compose example are in `deploy/`.

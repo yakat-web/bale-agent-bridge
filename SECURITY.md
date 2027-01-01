@@ -21,3 +21,9 @@
 - Payment methods are deliberately not allowlisted in the helpers.
 - Report issues privately to the repository owner instead of opening a public
   issue with exploit details.
+- Polling (no-host) mode puts the bot token in the agent machine's process
+  environment and lets every update reach that machine before filtering;
+  that is why it is recommended for private/semi, not public.
+- The operator console binds localhost by default and refuses a wider bind
+  without `BALE_CONSOLE_TOKEN`; reach it via VPN/SSH/authenticated proxy.
+  The bot token never reaches the browser.

@@ -3,7 +3,9 @@
 You are an AI agent setting this up (or operating it) for your user. Follow
 this exactly. Human overview: README.md / README.fa.md. Architecture:
 docs/ARCHITECTURE.md. Modes: docs/MODES.md. Operator console:
-docs/OPERATOR-CONSOLE.md. Voice transcription: docs/STT.md.
+docs/OPERATOR-CONSOLE.md. Voice transcription: docs/STT.md. Scenarios:
+docs/SCENARIOS.md. Deployment cookbook: deploy/README.md.
+Troubleshooting: docs/TROUBLESHOOTING.md.
 
 ## Hard rules (never break)
 
@@ -42,7 +44,54 @@ docs/OPERATOR-CONSOLE.md. Voice transcription: docs/STT.md.
     entry, payment approval) still need the app; say so in Bale when that
     happens.
 
-## Setup checklist (in order, verify each)
+## Pick the scenario first (ask only what you cannot infer)
+
+1. Does the user have a public HTTPS host (shared hosting counts)?
+   - No → **polling** (`agent/bale_polling.py`) on a machine that stays on.
+     Mode `private`, or `semi` with trusted people/groups. Refuse `public`
+     on polling unless the user insists after hearing why (spam reaches
+     their machine, token lives there).
+   - Yes → **webhook** (`webhook/bale-webhook.php`), mode `semi` default;
+     `public` only with the preset agent access in docs/MODES.md.
+   - VPS/Docker available and always-on wanted → either receiver as a
+     service (`deploy/`); webhook if strangers/groups matter.
+2. Agent runtime: Muse → Secure Vault variant (`muse/`); anything else →
+   env-token helpers (`client/`). Never mix: do not put a raw token where a
+   vault surrogate belongs.
+3. Optional pieces, only if the user wants them: operator console (human
+   supervision), fast lane (webhook only, instant approval taps), local
+   STT (voice). Approvals + per-chat history are on by default in groups.
+4. State the chosen scenario, mode, and what stays untested before deploying.
+
+## Polling setup checklist (no host)
+
+- [ ] `getWebhookInfo` checked; if a webhook is set, stop and ask before
+      `deleteWebhook` (rule 3). Polling and webhook cannot coexist (409).
+- [ ] `polling-config.json` copied from `agent/polling-config.example.json`,
+      owner/bot numeric ids and mode filled; config and data dir outside
+      any synced/committed folder.
+- [ ] Token only in the process environment / service env file (chmod 600).
+- [ ] One `--once` cycle runs clean; then loop/service
+      (`deploy/bale-polling.service`, compose, or Windows Task Scheduler —
+      deploy/README.md). Single instance only; the data-dir lock enforces it.
+- [ ] Live test: owner private message → queued in `queue.jsonl` → reply →
+      offset advanced; stranger dropped (semi/private) and remembered in
+      `pending_users`; group addressing + auto-whitelist as in webhook list.
+- [ ] Tell the user plainly: bot answers only while that machine is on.
+
+## Operator console (optional)
+
+- Portable: `console/bale_console.py --data-dir <receiver data> --history-dir
+  <history> --approvals-file <approvals>`; localhost bind default, wider
+  bind requires `BALE_CONSOLE_TOKEN`; reach it via VPN/SSH/proxy.
+- Pre-send supervision: submit drafts (`submit-draft`) instead of sending
+  for chats whose mode is `pre_send`; post-send: send normally, write
+  history immediately. Read the mode from `console-config.json`
+  (per-chat overrides global) before replying.
+- Access decisions in the console are the owner's (rule 9); apply exactly
+  the chosen level. Console writes the same state files the receivers read.
+
+## Setup checklist — webhook (in order, verify each)
 
 - [ ] Bot exists (BotFather). Group membership enabled in BotFather privacy
       settings if groups are wanted — otherwise adding to a group fails.
@@ -133,6 +182,9 @@ private message and approval taps only. No agent wake-up for notifications.
 - Receiver `500 queue must live outside docroot`: move data files out.
 - Receiver `403` on webhook: `?s=` secret mismatch. On fetch/ack/access:
   queue token mismatch (check the sha256 in config matches your token).
+- Polling `409` conflict: a webhook is still set. `getWebhookInfo` first;
+  `deleteWebhook` only if it is the user's to disconnect (rule 3).
 - Bot can't be added to group: BotFather group-membership setting is off.
+- Full table: docs/TROUBLESHOOTING.md.
 - Approval tap did nothing: fast lane down (agent hook still resolves, slower)
   or the tapper is not owner/co-owner (by design).

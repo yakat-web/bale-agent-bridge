@@ -8,7 +8,7 @@ An agent runtime (e.g. Muse) has no built-in Bale connection. Options:
 |---|---|
 | Official Bot API | Chosen. Admin methods, no account session at risk. |
 | Unofficial user-account MCP/bridge | Rejected: session = full account, ToS and breakage risk. |
-| Long-polling `getUpdates` from the agent | Works for manual checks, bad for wake-up: pollers/hooks usually have no credential access, and putting the bot token in a polling script means storing a raw secret. A minute-cron also burns an agent run every minute. Acceptable no-server fallback for `private` mode (docs/MODES.md). |
+| Long-polling `getUpdates` from the agent (`agent/bale_polling.py`) | Shipped as the no-host scenario: identical policy/queue shape, offset+state persisted locally. Trade-offs: spam reaches the agent machine before filtering and the token must live in that process's environment, so `private`/`semi` only (docs/SCENARIOS.md). Not a wake-up mechanism by itself — it is a standalone receiver process. |
 | Webhook → tiny receiver + queue → cheap count poll | Chosen. Filtering before queueing means strangers cost nothing; the count endpoint needs no secret and carries no content. |
 
 ## Components
@@ -38,8 +38,17 @@ An agent runtime (e.g. Muse) has no built-in Bale connection. Options:
   TinyASR (docs/STT.md).
 - `muse/` — Muse Secure-Vault variant (surrogate credential), same CLI
   surface as `client/bale_api.py`.
-- Operator console — runtime-specific supervisor UI (docs/OPERATOR-CONSOLE.md);
-  not shipped, built on the receiver endpoints above.
+- `agent/bale_polling.py` — no-host receiver: long-poll `getUpdates`, same
+  policy/rate limits/dedupe and queue shape as the PHP receiver, offset and
+  access-list state in a local data dir (same filenames as the host data).
+- `console/bale_console.py` — portable operator console (stdlib server +
+  embedded page): chats/history, drafts pre-send approval, send-as-bot,
+  access decisions writing the receiver state files, supervision modes.
+  Reference implementation; gaps vs the reference Space console are listed
+  in docs/OPERATOR-CONSOLE.md.
+- `deploy/` — systemd units (polling/fast lane/console), Dockerfile +
+  compose for polling, and the deployment cookbook (Windows, migration,
+  backup, uninstall).
 
 ## Invariants
 
@@ -73,3 +82,8 @@ An agent runtime (e.g. Muse) has no built-in Bale connection. Options:
 - [ ] Operator-composed media from console (sandbox-verified only)
 - [ ] Public/private mode on a live receiver (reference runs `semi`; policy
       covered by tests/test_policy.php in CI)
+- [ ] Polling receiver against live Bale (implemented + unit-tested with
+      synthetic updates, incl. policy parity with the PHP cases; not yet
+      run against a real bot)
+- [ ] Portable console against live Bale (unit-tested logic + local server
+      smoke test; send path needs a real token to verify)

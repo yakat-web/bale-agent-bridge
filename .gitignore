@@ -4,6 +4,14 @@
 *.env
 bale-config.php
 notify.json
+polling-config.json
+console-config.json
+console-drafts.json
+offset.json
+.polling.lock
+bale-bridge-data/
+deploy/.env
+deploy/polling-config.json
 
 # Receiver runtime data (lives outside docroot on the host)
 queue.jsonl

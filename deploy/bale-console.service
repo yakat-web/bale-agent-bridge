@@ -1,0 +1,22 @@
+# Portable operator console. Localhost by default; put it behind your own
+# authenticated reverse proxy / VPN instead of binding it publicly.
+# If you must bind beyond localhost, set BALE_CONSOLE_TOKEN in the env file
+# and change --bind deliberately.
+[Unit]
+Description=Bale agent bridge operator console
+After=network.target
+
+[Service]
+User=bale-bridge
+WorkingDirectory=/opt/bale-agent-bridge
+EnvironmentFile=/etc/bale-bridge/bale-bridge.env
+ExecStart=/usr/bin/python3 console/bale_console.py --data-dir /var/lib/bale-bridge --history-dir /var/lib/bale-bridge/history --approvals-file /var/lib/bale-bridge/approvals.json --bind 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bale-bridge
+
+[Install]
+WantedBy=multi-user.target

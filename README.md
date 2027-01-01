@@ -55,12 +55,17 @@ giving strangers a way to burn your agent quota.
 - **Mode-aware owner notifications:** unanswered private message, bot added to
   a new group, group auto-whitelisted (semi); unknown private message and
   approval taps (private). Sent by the fast lane, no agent wake-up.
-- **Operator console (design):** a human supervisor surface with chat history,
+- **Operator console:** a human supervisor surface with chat history,
   command/approval log, pre-send approval and post-send review (configurable
   globally and per chat), media display, access management and sending as the
-  bot — see [docs/OPERATOR-CONSOLE.md](docs/OPERATOR-CONSOLE.md). The console
-  itself is runtime-specific (built as a Muse Space in the reference
-  deployment) and is not shipped here; the receiver endpoints it needs are.
+  bot. The reference deployment runs it as a Muse Space; this repo ships a
+  portable stdlib reference implementation (`console/bale_console.py`) plus
+  the full rebuild spec and an honest gap list —
+  [docs/OPERATOR-CONSOLE.md](docs/OPERATOR-CONSOLE.md).
+- **Every deployment scenario:** no host (polling on your own machine),
+  shared PHP hosting (webhook), or VPS/container (systemd/Docker examples in
+  `deploy/`) × `private`/`semi`/`public` × Muse or any other agent —
+  matrix in [docs/SCENARIOS.md](docs/SCENARIOS.md).
 - **No slash-command menu required:** typed commands (`/ask` by default) work
   with or without a registered menu; the reference deployment removed the menu
   (`setMyCommands []`) and kept typed commands.
@@ -142,11 +147,51 @@ Muse users: `muse/bale_muse.py` + `muse/CONNECTOR.example.md` show the
 Secure-Vault variant, including the surrogate-in-URL gotcha (raw path segment
 only; quoting or a `bot` prefix breaks the swap and Bale returns 404).
 
+## No host? Polling mode
+
+No public HTTPS host, no domain, no public IP: run the receiver on your own
+always-on machine instead. `agent/bale_polling.py` long-polls `getUpdates`
+outbound, applies the **identical** admission policy as the PHP receiver
+(modes, owner/co-owners, media gate, blocklist, group addressing, semi
+auto-whitelist, rate limits, dedupe), and appends admitted updates to
+`queue.jsonl` in the same record shape, with offset/state/access lists
+persisted in a local data directory (same filenames as the host data).
+
+```bash
+cp agent/polling-config.example.json polling-config.json  # fill owner/bot ids, mode
+# config keys mirror webhook/bale-config.example.php: owner_id (0 = bootstrap,
+# queues nothing), co_owner_ids, bot_id, bot_username (no @), mode,
+# allowed_chats, allowed_users, commands, max_text, max_media_bytes,
+# cooldown_secs, per_10min, per_day, global_per_day, burst_limit,
+# burst_pause_secs, poll_timeout_secs
+BALE_BOT_TOKEN=... python3 agent/bale_polling.py \
+    --config polling-config.json --data-dir bale-bridge-data
+# one cycle only (cron-friendly): add --once. Stop: Ctrl+C / stop the service.
+```
+
+Trade-offs vs the webhook: latency is the long-poll cycle; every update
+(including spam) reaches your machine before filtering; the bot token must
+be in this process's environment; the bot answers only while the machine is
+on. Fine for `private`, workable for `semi`, **not recommended for
+`public`**. A webhook must not be set on the bot while polling —
+`getUpdates` returns 409 and the poller stops with a clear error; check
+`getWebhookInfo` and `deleteWebhook` first if that webhook is yours.
+Switching between polling and webhook later, systemd/Docker/Windows
+service setups, backup and uninstall: [deploy/README.md](deploy/README.md).
+Scenario matrix: [docs/SCENARIOS.md](docs/SCENARIOS.md).
+
+Status honesty: polling is implemented and unit-tested (policy parity with
+the PHP cases, queue shape, offset/dedupe, auto-whitelist, blocklist,
+rate limits — `tests/test_polling.py`), but **not yet live-tested against
+Bale**; the reference deployment runs the webhook.
+
 ## Removing it
 
 `deleteWebhook`, delete `bale-webhook.php` and the data directory outside the
 docroot, stop the fast lane, and revoke the bot token in BotFather if the bot
-itself is being retired.
+itself is being retired. Polling scenario: stop the poller/service/container
+and delete its data dir + config; nothing was registered with Bale.
+Per-scenario uninstall: [deploy/README.md](deploy/README.md).
 
 ## Status (reference deployment, verified live)
 
@@ -170,14 +215,17 @@ itself is being retired.
   (sandbox-verified only); public/private mode behaviour on the live receiver
   (the reference deployment runs `semi`; mode policy is covered by
   `tests/test_policy.php`, which runs in CI — PHP was not available on the
-  authoring machine, so the test file itself was not executed there).
+  authoring machine, so the test file itself was not executed there);
+  polling receiver and portable console against live Bale (both implemented
+  and unit-tested locally; see their sections).
 
 ## Tests
 
 ```bash
 php -l webhook/bale-webhook.php
 php tests/test_policy.php          # 31 policy cases: modes, co-owner, media, blocklist
-python3 -m unittest discover tests # approvals, history, chunking, allowlist
+python3 -m unittest discover tests # approvals, history, chunking, allowlist,
+                                   # polling policy parity, console logic
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of the above on push/PR.
