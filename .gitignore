@@ -1,0 +1,31 @@
+# Secrets — never commit
+.secrets.json
+.token
+*.env
+bale-config.php
+notify.json
+
+# Receiver runtime data (lives outside docroot on the host)
+queue.jsonl
+counter.json
+state.json
+auto-chats.json
+co-owners.json
+allowed-users.json
+blocked.json
+
+# Agent-side runtime data
+approvals.json
+history/
+inbox/
+outbox/
+*.log
+.fastlane-*.json
+.notify-state.json
+.notify-text.txt
+
+# Local speech-to-text build (binary + models are large, fetched separately)
+stt/
+
+__pycache__/
+*.pyc
