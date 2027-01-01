@@ -19,5 +19,6 @@ jobs:
         run: |
           python3 -m py_compile client/bale_api.py client/bale_queue.py \
             agent/bale_approvals.py agent/bale_fastlane.py \
-            agent/bale_history.py agent/bale_stt.py muse/bale_muse.py
+            agent/bale_history.py agent/bale_stt.py agent/bale_polling.py \
+            console/bale_console.py muse/bale_muse.py
           python3 -m unittest discover tests -v
