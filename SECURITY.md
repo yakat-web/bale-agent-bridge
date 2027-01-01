@@ -26,4 +26,13 @@
   that is why it is recommended for private/semi, not public.
 - The operator console binds localhost by default and refuses a wider bind
   without `BALE_CONSOLE_TOKEN`; reach it via VPN/SSH/authenticated proxy.
-  The bot token never reaches the browser.
+  The bot token never reaches the browser. It validates Host/Origin headers
+  (DNS-rebinding guard) and serves a strict Content-Security-Policy.
+- The webhook secret travels in the `?s=` query string (Bot API constraint),
+  so it appears in web-server access logs unless you redact the query string
+  or disable access logging for the webhook path. Treat old logs as secrets.
+- Rate-limit day buckets are UTC in both receivers, so limits reset at
+  00:00 UTC regardless of host timezone.
+- State files are updated under file locks with atomic rename in both
+  receivers, the approval store and the console; a writer that bypasses
+  those locks (editing the JSON by hand while running) can still race.

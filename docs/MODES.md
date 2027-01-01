@@ -32,7 +32,8 @@ blocklist are the cost/abuse guard; tune them before going public.
 
 - `semi`: unanswered private message, bot added to a new group, group
   auto-whitelisted.
-- `private`: unknown private message and approval taps only.
+- `private`: unknown private messages only. (Approval taps are resolved and
+  the approval message is edited in place; they do not send a notification.)
 - Sent by the fast lane (`agent/bale_fastlane.py` + `notify.json`), no agent
   wake-up.
 

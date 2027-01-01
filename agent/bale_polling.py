@@ -27,7 +27,6 @@ if that webhook is yours to disconnect; see AGENTS.md hard rule 3.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -35,8 +34,63 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
+
+# Cross-platform file lock. This helper is deliberately duplicated in the
+# few files that need it (polling, approvals, console): each file may be
+# copied standalone, so a shared module dependency would break that usage.
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
+
+
+def _try_lock_file(fh) -> bool:
+    """Non-blocking exclusive lock on an open file; True if acquired.
+
+    POSIX uses fcntl.flock, Windows msvcrt.locking. With neither backend
+    this warns and returns True (no-op) so the poller still runs, just
+    without single-instance protection.
+    """
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    if msvcrt is not None:
+        fh.seek(0)
+        if fh.read(1) == b"":
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    print("warning: no file-lock backend (fcntl/msvcrt) on this platform; "
+          "single-instance lock disabled", file=sys.stderr)
+    return True
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the request URL carries the bot token, and a
+    redirect could forward it (or the POST body) to another host.
+    Same pattern as client/bale_api.py."""
+
+    def redirect_request(self, *args):  # noqa: D102
+        raise RuntimeError("redirect refused, verify the endpoint")
+
+
+def _urlopen_no_redirect(request, timeout):
+    return urllib.request.build_opener(NoRedirect()).open(
+        request, timeout=timeout)
 
 DEFAULTS = {
     "owner_id": 0,               # 0 = bootstrap, queues nothing
@@ -210,7 +264,9 @@ class RateLimiter:
         if is_owner:
             return True, "owner"
         now = int(time.time()) if now is None else now
-        today = date.fromtimestamp(now).isoformat()
+        # UTC day bucket: local time would shift the daily caps with the
+        # host timezone / DST and disagree with other receivers.
+        today = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
         state = self.state
         if state.get("day") != today:
             state = {"day": today, "users": {}, "global_day": 0,
@@ -299,12 +355,16 @@ class Poller:
             f"https://{host}/bot{token}/getUpdates", data=body,
             headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout + 15) as resp:
+            with _urlopen_no_redirect(request, timeout + 15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
                 raise WebhookConflict() from None
             raise ApiError(f"getUpdates HTTP {exc.code}") from None
+        except RuntimeError:
+            # NoRedirect refusal; message carries no token/URL.
+            raise ApiError("getUpdates redirect refused, "
+                           "verify the endpoint") from None
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             raise ApiError(f"getUpdates failed: {type(exc).__name__}") from None
         if not payload.get("ok"):
@@ -463,10 +523,8 @@ def main(argv=None) -> int:
               file=sys.stderr)
     # Single instance: two pollers on one bot fight over getUpdates.
     lock_path = poller.data_dir / ".polling.lock"
-    lock_fh = lock_path.open("w")
-    try:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock_fh = lock_path.open("a+b")
+    if not _try_lock_file(lock_fh):
         print("another bale_polling instance is running on this data dir",
               file=sys.stderr)
         return 2

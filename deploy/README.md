@@ -36,6 +36,18 @@ Webhook on a VPS instead: serve `webhook/bale-webhook.php` with PHP-FPM
 behind your TLS reverse proxy, config + data outside the web root exactly
 as on shared hosting (README setup steps 4–5).
 
+**Access logs:** the webhook secret is in the `?s=` query string, so redact
+it before it reaches disk. nginx example: define a log format without
+`$args`/`$request_uri` for this location, e.g.
+`access_log /var/log/nginx/bale.log bale_noquery;` with
+`log_format bale_noquery '$remote_addr $time_local $request_method $uri $status';`
+Apache: use a `LogFormat` with `%U` instead of `%r`. On shared hosting you
+cannot always change the format — then ask the host, restrict log access,
+and rotate the webhook secret if logs were exposed.
+
+**Fast lane helper:** defaults to `client/bale_api.py`; Muse/Secure-Vault
+deployments set `BALE_API_HELPER=../muse/bale_muse.py` in the env file.
+
 ## Docker (polling, outbound-only)
 
 ```bash

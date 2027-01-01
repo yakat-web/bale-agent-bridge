@@ -15,7 +15,11 @@ this reference implementation does not cover (tags, Jalali separators,
 @username directory, live media registration).
 
 Security: binds 127.0.0.1 by default. Binding anything else requires
-BALE_CONSOLE_TOKEN (sent as X-Console-Token header by the page). The bot
+BALE_CONSOLE_TOKEN (sent as X-Console-Token header by the page). Host is
+validated against localhost/127.0.0.1/[::1] plus the configured bind host
+(DNS-rebinding defence), POST Origin is checked when present, and every
+response carries a hash-pinned Content-Security-Policy (no unsafe-inline)
+plus X-Content-Type-Options: nosniff. The bot
 token, when present, comes from BALE_BOT_TOKEN and is never printed or
 sent to the browser; without it, approve/send record the decision and
 report "not sent" instead of pretending.
@@ -29,16 +33,121 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
+import hashlib
 import json
 import os
+import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+# Cross-platform file lock. This helper is deliberately duplicated in the
+# few files that need it (polling, approvals, console): each file may be
+# copied standalone, so a shared module dependency would break that usage.
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
+
+_lock_warned = False
+# ThreadingHTTPServer runs handlers concurrently; the thread lock covers
+# in-process races and the file lock covers other processes (agent CLI,
+# receiver) touching the same state files.
+_THREAD_LOCK = threading.RLock()
+
+
+def _warn_no_lock():
+    global _lock_warned
+    if not _lock_warned:
+        _lock_warned = True
+        print("warning: no file-lock backend (fcntl/msvcrt) on this "
+              "platform; continuing without inter-process locking",
+              file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _state_lock(lock_path: Path):
+    """Thread lock + exclusive inter-process file lock for a state RMW."""
+    with _THREAD_LOCK:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+b")
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            elif msvcrt is not None:
+                fh.seek(0)
+                if fh.read(1) == b"":
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                while True:  # LK_LOCK alone gives up after ~10s
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+            else:
+                _warn_no_lock()
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            fh.close()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the request URL carries the bot token, and a
+    redirect could forward it to another host. Same pattern as
+    client/bale_api.py."""
+
+    def redirect_request(self, *args):  # noqa: D102
+        raise RuntimeError("redirect refused, verify the endpoint")
+
+
+def _urlopen_no_redirect(request, timeout):
+    return urllib.request.build_opener(NoRedirect()).open(
+        request, timeout=timeout)
+
+
+MAX_TEXT = 4096  # Bale sendMessage cap, same as client/bale_api.py
+
+
+def chunks(text: str, size: int = MAX_TEXT) -> list[str]:
+    """Split text into <=size parts, preferring newline cuts.
+
+    Identical logic to client/bale_api.py chunks() so console sends and
+    CLI sends break long messages the same way.
+    """
+    if len(text) <= size:
+        return [text]
+    out, rest = [], text
+    while len(rest) > size:
+        cut = rest.rfind("\n", 0, size)
+        if cut < size // 2:
+            cut = size
+        out.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    if rest:
+        out.append(rest)
+    return out
 
 # --- Pure state logic (unit-tested, no I/O beyond the data dir) -------------
 
@@ -82,8 +191,8 @@ def _int_list(path: Path) -> list[int]:
     return out
 
 
-def apply_access_action(data_dir: Path, action: str, ident: int,
-                        owner_id: int = 0) -> dict:
+def _apply_access_action(data_dir: Path, action: str, ident: int,
+                         owner_id: int = 0) -> dict:
     """Apply one access action to the receiver state files.
 
     Same action vocabulary as the webhook ?access=1 endpoint, so a console
@@ -121,8 +230,16 @@ def apply_access_action(data_dir: Path, action: str, ident: int,
     return {"ok": True, "action": action, "id": ident, kind: current}
 
 
-def resolve_pending_request(data_dir: Path, user_id: int, choice: str,
-                            owner_id: int = 0) -> dict:
+def apply_access_action(data_dir: Path, action: str, ident: int,
+                        owner_id: int = 0) -> dict:
+    """apply_access_action under thread + file lock (concurrent handlers
+    or processes must not lose each other's read-modify-write)."""
+    with _state_lock(Path(data_dir) / ".console-state.lock"):
+        return _apply_access_action(data_dir, action, ident, owner_id)
+
+
+def _resolve_pending_request(data_dir: Path, user_id: int, choice: str,
+                             owner_id: int = 0) -> dict:
     """Owner's four choices for a pending access request.
 
     full -> co-owner; allowed -> allowed user; block -> blocked user;
@@ -133,7 +250,9 @@ def resolve_pending_request(data_dir: Path, user_id: int, choice: str,
     if choice not in mapping:
         raise ValueError(f"unknown choice: {choice}")
     if mapping[choice]:
-        apply_access_action(data_dir, mapping[choice], user_id, owner_id)
+        # Internal impl: the public wrapper would re-take the file lock
+        # this call already holds (via resolve_pending_request) and deadlock.
+        _apply_access_action(data_dir, mapping[choice], user_id, owner_id)
     counter_path = data_dir / "counter.json"
     counter = read_json(counter_path, {})
     if isinstance(counter, dict):
@@ -145,6 +264,12 @@ def resolve_pending_request(data_dir: Path, user_id: int, choice: str,
     return {"ok": True, "user_id": user_id, "choice": choice}
 
 
+def resolve_pending_request(data_dir: Path, user_id: int, choice: str,
+                            owner_id: int = 0) -> dict:
+    with _state_lock(Path(data_dir) / ".console-state.lock"):
+        return _resolve_pending_request(data_dir, user_id, choice, owner_id)
+
+
 def supervision_mode(config: dict, chat_id) -> str:
     per_chat = config.get("per_chat") if isinstance(config, dict) else None
     if isinstance(per_chat, dict) and str(chat_id) in per_chat:
@@ -154,38 +279,48 @@ def supervision_mode(config: dict, chat_id) -> str:
     return mode if mode in SUPERVISION_MODES else "post_send"
 
 
+def _drafts_lock(drafts_path: Path) -> Path:
+    drafts_path = Path(drafts_path)
+    return drafts_path.with_name(drafts_path.name + ".lock")
+
+
 def submit_draft(drafts_path: Path, chat_id: int, text: str,
                  media: dict | None = None) -> dict:
-    drafts = read_json(drafts_path, {})
-    if not isinstance(drafts, dict):
-        drafts = {}
-    draft = {"id": secrets.token_hex(6), "chat_id": int(chat_id),
-             "text": text[:8000], "media": media, "status": "pending",
-             "created_at": int(time.time())}
-    drafts[draft["id"]] = draft
-    write_json(drafts_path, drafts)
-    return draft
+    with _state_lock(_drafts_lock(drafts_path)):
+        drafts = read_json(drafts_path, {})
+        if not isinstance(drafts, dict):
+            drafts = {}
+        draft = {"id": secrets.token_hex(6), "chat_id": int(chat_id),
+                 "text": text[:8000], "media": media, "status": "pending",
+                 "created_at": int(time.time())}
+        drafts[draft["id"]] = draft
+        write_json(drafts_path, drafts)
+        return draft
 
 
 def resolve_draft(drafts_path: Path, draft_id: str, decision: str,
                   edited_text: str | None = None) -> dict:
-    """Approve (optionally edited) or reject a draft; resolves exactly once."""
+    """Approve (optionally edited) or reject a draft; resolves exactly once.
+
+    Thread + file locked: two concurrent resolves must not both succeed.
+    """
     if decision not in ("approve", "reject"):
         raise ValueError(f"unknown decision: {decision}")
-    drafts = read_json(drafts_path, {})
-    draft = drafts.get(draft_id) if isinstance(drafts, dict) else None
-    if not draft:
-        raise ValueError("draft not found")
-    if draft.get("status") != "pending":
-        raise ValueError(f"draft already {draft.get('status')}")
-    if edited_text is not None:
-        draft["text"] = edited_text[:8000]
-        draft["edited"] = True
-    draft["status"] = "approved" if decision == "approve" else "rejected"
-    draft["resolved_at"] = int(time.time())
-    drafts[draft_id] = draft
-    write_json(drafts_path, drafts)
-    return draft
+    with _state_lock(_drafts_lock(drafts_path)):
+        drafts = read_json(drafts_path, {})
+        draft = drafts.get(draft_id) if isinstance(drafts, dict) else None
+        if not draft:
+            raise ValueError("draft not found")
+        if draft.get("status") != "pending":
+            raise ValueError(f"draft already {draft.get('status')}")
+        if edited_text is not None:
+            draft["text"] = edited_text[:8000]
+            draft["edited"] = True
+        draft["status"] = "approved" if decision == "approve" else "rejected"
+        draft["resolved_at"] = int(time.time())
+        drafts[draft_id] = draft
+        write_json(drafts_path, drafts)
+        return draft
 
 
 def list_chats(data_dir: Path, history_dir: Path) -> list[dict]:
@@ -238,23 +373,38 @@ def chat_messages(history_dir: Path, chat_id: str, limit: int = 100) -> list[dic
 
 
 def send_as_bot(chat_id: int, text: str) -> dict:
-    """Send via Bot API if BALE_BOT_TOKEN is set; honest result either way."""
+    """Send via Bot API if BALE_BOT_TOKEN is set; honest result either way.
+
+    Text longer than MAX_TEXT is sent as sequential chunks (same limit
+    and splitting as client/bale_api.py); a failure mid-way reports how
+    many parts actually went out. Redirects are refused (token in URL)
+    and error reasons never contain the token or URL.
+    """
     token = os.environ.get("BALE_BOT_TOKEN", "")
     if not token:
         return {"sent": False, "reason": "BALE_BOT_TOKEN not set"}
     host = os.environ.get("BALE_API_HOST", "tapi.bale.ai")
-    body = json.dumps({"chat_id": str(chat_id), "text": text},
-                      ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        f"https://{host}/bot{token}/sendMessage", data=body,
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        return {"sent": False, "reason": type(exc).__name__}
-    return {"sent": bool(payload.get("ok")),
-            "reason": "" if payload.get("ok") else "api not ok"}
+    parts = chunks(text)
+    for index, part in enumerate(parts):
+        body = json.dumps({"chat_id": str(chat_id), "text": part},
+                          ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            f"https://{host}/bot{token}/sendMessage", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with _urlopen_no_redirect(request, timeout=20) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except RuntimeError:
+            return {"sent": False, "reason": "redirect refused",
+                    "parts_sent": index, "parts": len(parts)}
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            return {"sent": False, "reason": type(exc).__name__,
+                    "parts_sent": index, "parts": len(parts)}
+        if not payload.get("ok"):
+            return {"sent": False, "reason": "api not ok",
+                    "parts_sent": index, "parts": len(parts)}
+    return {"sent": True, "reason": "", "parts_sent": len(parts),
+            "parts": len(parts)}
 
 
 # --- HTTP server --------------------------------------------------------------
@@ -331,9 +481,16 @@ section{margin:14px 0}button{min-height:36px;margin:2px;cursor:pointer}
 textarea,input,select{background:#1c1c1c;color:#eee;border:1px solid #444;padding:8px;width:100%;box-sizing:border-box}
 .card{border:1px solid #333;border-radius:8px;padding:10px;margin:8px 0}
 .empty{color:#888;padding:16px}
+#search{max-width:220px}
+#authmsg{color:#f87171;font-size:13px}
+.idrow{display:flex;gap:8px;align-items:center;justify-content:space-between;
+padding:4px 0;border-bottom:1px solid #222}
+.addrow{display:flex;gap:8px;margin:6px 0}.addrow input{flex:1;width:auto}
+.addrow button{white-space:nowrap}
 </style></head><body>
 <header><b>کنسول اپراتور بله</b><span id="sendstate" class="badge"></span>
-<input id="search" placeholder="جست‌وجوی چت…" style="max-width:220px"></header>
+<span id="authmsg"></span><button id="authretry" hidden>وارد کردن توکن</button>
+<input id="search" placeholder="جست‌وجوی چت…"></header>
 <main><div id="chats"></div><div id="view">
 <section id="pending"></section><section id="drafts"></section>
 <section id="approvals"></section><section id="messages"></section>
@@ -345,15 +502,55 @@ textarea,input,select{background:#1c1c1c;color:#eee;border:1px solid #444;paddin
 <script>
 let token=sessionStorage.getItem('consoleToken')||'';
 let state=null,selected=null,lastHash='';
-async function api(path,body){
+// Auth failure is terminal until the operator clicks the retry button:
+// cancelling the token prompt (or entering a wrong token twice) must not
+// loop — the 3s refresh would otherwise re-prompt forever.
+let authStopped=false;
+function stopAuth(message){
+  authStopped=true;
+  document.getElementById('authmsg').textContent=message;
+  document.getElementById('authretry').hidden=false;
+  return {ok:false,error:'unauthorized'};}
+async function api(path,body,retries){
+  if(authStopped)return {ok:false,error:'unauthorized'};
+  retries=retries||0;
   const r=await fetch(path,{method:body?'POST':'GET',
     headers:{'Content-Type':'application/json','X-Console-Token':token},
     body:body?JSON.stringify(body):undefined});
-  if(r.status===401){token=prompt('توکن کنسول')||'';
-    sessionStorage.setItem('consoleToken',token);return api(path,body);}
+  if(r.status===401){
+    if(retries>=2)return stopAuth('توکن پذیرفته نشد؛ متوقف شد.');
+    const entered=prompt('توکن کنسول');
+    if(entered===null||entered==='')
+      return stopAuth('ورود توکن لغو شد؛ برای ادامه دکمه را بزنید.');
+    token=entered;
+    sessionStorage.setItem('consoleToken',token);
+    return api(path,body,retries+1);}
   return r.json();}
 function el(tag,text,cls){const e=document.createElement(tag);
   if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;}
+// One access list with add/remove controls wired to POST /api/access.
+// DOM APIs + textContent only; never inject markup strings.
+function accessSection(title,ids,addAction,removeAction,addLabel,removeLabel,confirmAdd){
+  const box=el('div',null,'card');box.append(el('h4',title));
+  if(!ids.length)box.append(el('div','خالی است','empty'));
+  for(const id of ids){const row=el('div',null,'idrow');
+    row.append(el('span',String(id)));
+    const rm=el('button',removeLabel);
+    rm.onclick=async()=>{const r=await api('/api/access',
+        {action:removeAction,id:id});
+      if(r.ok===false)alert('خطا: '+(r.error||''));refresh(true);};
+    row.append(rm);box.append(row);}
+  const add=el('div',null,'addrow');
+  const input=el('input');input.type='number';
+  input.placeholder='شناسه عددی';input.dataset.accessInput=addAction;
+  const btn=el('button',addLabel);
+  btn.onclick=async()=>{const id=parseInt(input.value,10);
+    if(!id){alert('شناسه عددی معتبر وارد کنید');return;}
+    if(confirmAdd&&!confirm(confirmAdd+' '+id+'؟'))return;
+    const r=await api('/api/access',{action:addAction,id:id});
+    if(r.ok===false)alert('خطا: '+(r.error||''));else input.value='';
+    refresh(true);};
+  add.append(input,btn);box.append(add);return box;}
 function render(){
   document.getElementById('sendstate').textContent=
     state.can_send?'ارسال فعال':'توکن بات نیست؛ ارسال انجام نمی‌شود';
@@ -394,8 +591,29 @@ function render(){
   if(state.approvals.length){ap.append(el('h3','تأییدهای گروهی'));
     for(const a of state.approvals)ap.append(el('div',
       a.status+' — '+a.requester+': '+a.task,'card'));}
-  const acc=document.getElementById('access');acc.replaceChildren();
-  acc.append(el('h3','دسترسی‌ها'),el('div',JSON.stringify(state.access)));
+  const acc=document.getElementById('access');
+  const savedInputs={};
+  acc.querySelectorAll('input[data-access-input]').forEach(
+    i=>{savedInputs[i.dataset.accessInput]=i.value;});
+  acc.replaceChildren();
+  acc.append(el('h3','دسترسی‌ها'));
+  const access=state.access||{},blocked=access.blocked||{};
+  acc.append(
+    accessSection('چت‌های مجاز (auto-whitelist)',
+      access.whitelisted_chats||[],'whitelist_add','whitelist_remove',
+      'افزودن چت','حذف'),
+    accessSection('هم‌مالک‌ها (دسترسی کامل)',access.co_owners||[],
+      'coowner_add','coowner_remove','افزودن هم‌مالک','حذف',
+      'دسترسی کامل داده شود به'),
+    accessSection('کاربران مجاز',access.allowed_users||[],
+      'allowed_add','allowed_remove','افزودن کاربر','حذف'),
+    accessSection('کاربران مسدود',blocked.users||[],
+      'block_user','unblock_user','مسدود کردن','رفع مسدودی','مسدود شود'),
+    accessSection('چت‌های مسدود',blocked.chats||[],
+      'block_chat','unblock_chat','مسدود کردن چت','رفع مسدودی','مسدود شود'));
+  acc.querySelectorAll('input[data-access-input]').forEach(
+    i=>{if(savedInputs[i.dataset.accessInput])
+      i.value=savedInputs[i.dataset.accessInput];});
   const sup=document.getElementById('supervision');sup.replaceChildren();
   sup.append(el('h3','حالت نظارت (سراسری)'));
   const sel=el('select');
@@ -411,6 +629,7 @@ async function loadMessages(){
   if(!selected){box.append(el('div','یک چت را انتخاب کنید','empty'));return;}
   const data=await api('/api/messages?chat_id='+encodeURIComponent(selected));
   box.append(el('h3','گفت‌وگو '+selected));
+  if(!data.messages){box.append(el('div','دسترسی نیست','empty'));return;}
   if(!data.messages.length)box.append(el('div','پیامی ثبت نشده','empty'));
   for(const m of data.messages){const d=el('div',null,'msg '+m.role);
     d.append(el('div',(m.name||m.role)+': '+m.text));
@@ -418,9 +637,15 @@ async function loadMessages(){
       (m.media.caption?' — '+m.media.caption:''),'badge'));
     box.append(d);}}
 async function refresh(force){
-  const data=await api('/api/state');const hash=JSON.stringify(data);
+  const data=await api('/api/state');
+  if(!data||data.ok===false)return; /* auth stopped; banner already shown */
+  const hash=JSON.stringify(data);
   if(!force&&hash===lastHash)return; /* patch only on change; composer untouched */
   lastHash=hash;state=data;render();}
+document.getElementById('authretry').onclick=()=>{
+  authStopped=false;token='';sessionStorage.removeItem('consoleToken');
+  document.getElementById('authmsg').textContent='';
+  document.getElementById('authretry').hidden=true;refresh(true);};
 document.getElementById('search').oninput=render;
 document.getElementById('send').onclick=async()=>{
   if(!selected){alert('اول چت را انتخاب کنید');return;}
@@ -434,7 +659,65 @@ refresh(true);setInterval(()=>refresh(false),3000);
 """
 
 
-def make_handler(console: Console, console_token: str):
+# --- DNS-rebinding / CSRF hardening ------------------------------------------
+# The page is one inline <style> + one inline <script>, so the CSP can pin
+# both by sha256 hash: no 'unsafe-inline' needed. Hashes are computed from
+# PAGE itself, so editing the page can never silently desync the policy.
+
+def _inline_hash(page: str, tag: str) -> str:
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", page, re.DOTALL)
+    content = match.group(1) if match else ""
+    digest = hashlib.sha256(content.encode("utf-8")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def content_security_policy(page: str = PAGE) -> str:
+    return (
+        "default-src 'none'; "
+        f"script-src 'sha256-{_inline_hash(page, 'script')}'; "
+        f"style-src 'sha256-{_inline_hash(page, 'style')}'; "
+        "connect-src 'self'; img-src 'self' data:; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_HOST_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d+)?$")
+
+
+def _allowed_hosts(bind_host: str) -> set:
+    hosts = set(LOCAL_HOSTS)
+    bind = (bind_host or "").strip().strip("[]").lower().rstrip(".")
+    # A wildcard bind names no host a browser would send; only a concrete
+    # configured bind host is added (wider binds still require the token).
+    if bind and bind not in ("0.0.0.0", "::", "*"):
+        hosts.add(bind)
+    return hosts
+
+
+def host_allowed(host_header, bind_host: str = "127.0.0.1") -> bool:
+    """Host must be a local name or the configured bind host.
+
+    This is the DNS-rebinding defence: a rebound evil.example resolving
+    to 127.0.0.1 still sends Host: evil.example and is refused.
+    """
+    if not host_header or not _HOST_RE.match(host_header.strip()):
+        return False
+    hostname = urlparse("//" + host_header.strip()).hostname or ""
+    return hostname.lower().rstrip(".") in _allowed_hosts(bind_host)
+
+
+def origin_allowed(origin, bind_host: str = "127.0.0.1") -> bool:
+    """POST Origin, when present, must be a local/configured origin."""
+    if origin is None or origin == "":
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    return parsed.hostname.lower().rstrip(".") in _allowed_hosts(bind_host)
+
+
+def make_handler(console: Console, console_token: str,
+                 bind_host: str = "127.0.0.1"):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep tokens/paths out of logs
             pass
@@ -445,11 +728,23 @@ def make_handler(console: Console, console_token: str):
             return secrets.compare_digest(
                 self.headers.get("X-Console-Token", ""), console_token)
 
+        def _security_headers(self):
+            self.send_header("Content-Security-Policy",
+                             content_security_policy())
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+
+        def _check_host(self) -> bool:
+            if host_allowed(self.headers.get("Host"), bind_host):
+                return True
+            self._json({"ok": False, "error": "bad host"}, 403)
+            return False
+
         def _json(self, data, status=200):
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
+            self._security_headers()
             self.end_headers()
             self.wfile.write(body)
 
@@ -464,12 +759,14 @@ def make_handler(console: Console, console_token: str):
             return data if isinstance(data, dict) else {}
 
         def do_GET(self):
+            if not self._check_host():
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/":
                 body = PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
+                self._security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -484,6 +781,10 @@ def make_handler(console: Console, console_token: str):
             return self._json({"ok": False, "error": "not found"}, 404)
 
         def do_POST(self):
+            if not self._check_host():
+                return
+            if not origin_allowed(self.headers.get("Origin"), bind_host):
+                return self._json({"ok": False, "error": "bad origin"}, 403)
             if not self._authorized():
                 return self._json({"ok": False, "error": "unauthorized"}, 401)
             body = self._body()
@@ -509,14 +810,15 @@ def make_handler(console: Console, console_token: str):
                     return self._json(send_as_bot(
                         int(body.get("chat_id") or 0), str(body.get("text") or "")))
                 if self.path == "/api/supervision":
-                    config = read_json(console.config_path, {})
-                    if not isinstance(config, dict):
-                        config = {}
-                    if body.get("global_mode") in SUPERVISION_MODES:
-                        config["global_mode"] = body["global_mode"]
-                    if body.get("chat_id") and body.get("mode") in SUPERVISION_MODES:
-                        config.setdefault("per_chat", {})[str(body["chat_id"])] = body["mode"]
-                    write_json(console.config_path, config)
+                    with _state_lock(console.data_dir / ".console-state.lock"):
+                        config = read_json(console.config_path, {})
+                        if not isinstance(config, dict):
+                            config = {}
+                        if body.get("global_mode") in SUPERVISION_MODES:
+                            config["global_mode"] = body["global_mode"]
+                        if body.get("chat_id") and body.get("mode") in SUPERVISION_MODES:
+                            config.setdefault("per_chat", {})[str(body["chat_id"])] = body["mode"]
+                        write_json(console.config_path, config)
                     return self._json({"ok": True, "supervision": config})
             except (ValueError, TypeError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
@@ -526,19 +828,28 @@ def make_handler(console: Console, console_token: str):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # --data-dir is defined once on a shared parent so it works in both
+    # positions: `prog --data-dir X submit-draft ...` and
+    # `prog submit-draft --data-dir X ...`. SUPPRESS default keeps the
+    # subparser from clobbering a value given before the subcommand.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-dir", default=argparse.SUPPRESS,
+                        help="receiver data directory")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                     parents=[common])
     sub = parser.add_subparsers(dest="cmd")
-    draft = sub.add_parser("submit-draft", help="agent: queue a pre-send draft")
-    draft.add_argument("--data-dir", default="bale-bridge-data")
+    draft = sub.add_parser("submit-draft", parents=[common],
+                           help="agent: queue a pre-send draft")
     draft.add_argument("--chat-id", type=int, required=True)
     draft.add_argument("--text-file", required=True)
-    parser.add_argument("--data-dir", default="bale-bridge-data")
     parser.add_argument("--history-dir", default="agent/history")
     parser.add_argument("--approvals-file", default="agent/approvals.json")
     parser.add_argument("--owner-id", type=int, default=0)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
+    if not hasattr(args, "data_dir"):
+        args.data_dir = "bale-bridge-data"
 
     if args.cmd == "submit-draft":
         text = Path(args.text_file).read_text(encoding="utf-8")
@@ -556,7 +867,7 @@ def main(argv=None) -> int:
                       Path(args.approvals_file), args.owner_id)
     console.data_dir.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((args.bind, args.port),
-                                 make_handler(console, console_token))
+                                 make_handler(console, console_token, args.bind))
     print(f"operator console on http://{args.bind}:{args.port} "
           f"({'token required' if console_token else 'localhost only'})")
     try:

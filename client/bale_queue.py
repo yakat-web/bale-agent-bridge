@@ -15,14 +15,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
-import os
-
 BASE = os.environ.get("BALE_QUEUE_URL", "https://gw.example.com/bale-webhook.php")
 SECRETS = Path(__file__).with_name(".secrets.json")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: requests carry the X-Queue-Token header, which
+    urllib would otherwise forward to the redirect target. Same pattern
+    as client/bale_api.py."""
+
+    def redirect_request(self, *args):  # noqa: D102
+        raise RuntimeError("redirect refused, verify the endpoint")
+
+
+def _urlopen_no_redirect(request, timeout):
+    return urllib.request.build_opener(NoRedirect()).open(
+        request, timeout=timeout)
 
 
 def token() -> str:
@@ -37,8 +51,18 @@ def request(method: str, query: str, body: dict | None = None) -> dict:
         f"{BASE}?{query}", data=data, method=method,
         headers={"X-Queue-Token": token(), "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with _urlopen_no_redirect(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except RuntimeError:
+        raise RuntimeError(
+            "queue request redirect refused, verify BALE_QUEUE_URL") from None
+    except urllib.error.HTTPError as exc:
+        # Status only: never echo the URL or headers (token) in errors.
+        raise RuntimeError(f"queue request HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise RuntimeError(
+            f"queue request failed: {type(exc).__name__}") from None
 
 
 def main() -> None:
@@ -58,8 +82,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.cmd == "count":
         req = urllib.request.Request(f"{BASE}?count=1", method="GET")
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            print(resp.read().decode("utf-8"))
+        try:
+            with _urlopen_no_redirect(req, timeout=20) as resp:
+                print(resp.read().decode("utf-8"))
+        except RuntimeError:
+            raise SystemExit(
+                "count redirect refused, verify BALE_QUEUE_URL") from None
+        except urllib.error.HTTPError as exc:
+            raise SystemExit(f"count HTTP {exc.code}") from None
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise SystemExit(
+                f"count failed: {type(exc).__name__}") from None
     elif args.cmd == "fetch":
         print(json.dumps(request("GET", "fetch=1"), ensure_ascii=False, indent=2))
     elif args.cmd == "ack":

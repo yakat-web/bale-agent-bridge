@@ -79,5 +79,110 @@ foreach ($cases as [$update, $override, $want, $label]) {
     if (!$ok) $fail++;
     echo ($ok ? 'PASS' : 'FAIL') . " $label\n";
 }
-echo $fail === 0 ? "ALL PASS (" . count($cases) . " cases)\n" : "$fail FAILURES\n";
+// --- Extra unit cases: rate_ok, extract_media, reason preservation,
+// queue-token hash forms, docroot prefix logic. Each check() is one case.
+$extra = 0;
+$check = function (bool $cond, string $label) use (&$fail, &$extra): void {
+    $extra++;
+    if (!$cond) $fail++;
+    echo ($cond ? 'PASS' : 'FAIL') . " $label\n";
+};
+
+// rate_ok (8 cases)
+$check(rate_ok($config, 111, true) === [true, 'owner'], 'rate: owner exempt');
+$rateCfg = array_merge($config, ['state_file' => "$tmp/rate-basic.json"]);
+$check(rate_ok($rateCfg, 333, false) === [true, 'ok'], 'rate: first non-owner ok');
+$check(rate_ok($rateCfg, 333, false) === [false, 'cooldown'], 'rate: immediate repeat cooldown');
+$check(rate_ok(array_merge($config, ['state_file' => "$tmp/rate-perday.json",
+    'cooldown_secs' => 0, 'per_day' => 0]), 333, false) === [false, 'per_day'],
+    'rate: per_day cap');
+$check(rate_ok(array_merge($config, ['state_file' => "$tmp/rate-global.json",
+    'cooldown_secs' => 0, 'global_per_day' => 0]), 333, false) === [false, 'global_per_day'],
+    'rate: global_per_day cap');
+$check(rate_ok(array_merge($config, ['state_file' => '']), 333, false)
+    === [false, 'no_state_file'], 'rate: no state file fails closed');
+$now = time();
+file_put_contents("$tmp/rate-burst.json", json_encode([
+    'day' => gmdate('Y-m-d', $now), 'users' => [], 'global_day' => 0,
+    'burst' => [], 'paused_until' => $now + 3600]));
+date_default_timezone_set('Asia/Tehran');
+$check(rate_ok(array_merge($config, ['state_file' => "$tmp/rate-burst.json"]),
+    333, false) === [false, 'burst_paused'], 'rate: burst pause, UTC day bucket');
+date_default_timezone_set('UTC');
+file_put_contents("$tmp/rate-10min.json", json_encode([
+    'day' => gmdate('Y-m-d', $now),
+    'users' => ['333' => ['recent' => array_fill(0, 5, $now - 60),
+                          'day_count' => 5, 'last' => $now - 60]],
+    'global_day' => 5, 'burst' => [], 'paused_until' => 0]));
+$check(rate_ok(array_merge($config, ['state_file' => "$tmp/rate-10min.json"]),
+    333, false) === [false, 'per_10min'], 'rate: per_10min cap');
+
+// extract_media (5 cases)
+$check(extract_media(media_msg(111, 'private', 111, 1000)['message']) === [
+    'type' => 'document', 'file_id' => 'F1', 'file_name' => 'a.pdf',
+    'mime_type' => 'application/pdf', 'file_size' => 1000, 'caption' => 'see this'],
+    'media: document fields + caption');
+$check(extract_media(['caption' => 'cap', 'photo' => [
+    ['file_id' => 'small', 'file_size' => 10],
+    ['file_id' => 'big', 'file_size' => 99],
+    ['file_id' => 'mid', 'file_size' => 50]]]) === [
+    'type' => 'photo', 'file_id' => 'big', 'file_name' => '',
+    'mime_type' => 'image/jpeg', 'file_size' => 99, 'caption' => 'cap'],
+    'media: photo picks largest size');
+$check(extract_media(['voice' => ['file_id' => 'V1',
+    'mime_type' => 'audio/ogg', 'file_size' => 123]]) === [
+    'type' => 'voice', 'file_id' => 'V1', 'file_name' => '',
+    'mime_type' => 'audio/ogg', 'file_size' => 123, 'caption' => ''],
+    'media: voice fields');
+$check(extract_media(['text' => 'hi']) === null, 'media: plain text is null');
+$check(extract_media(['photo' => []]) === null, 'media: empty photo is null');
+
+// reason preservation (6 cases)
+[$autoAdmit, $autoReason] = policy_decide(msg(111, 'group', -3003, '@my_bot hi'), $config);
+$check($autoAdmit && $autoReason === 'group_auto_whitelist',
+    'reason: policy auto-whitelist reason');
+$check(merge_admit_reason('group_auto_whitelist', true, 'owner') === 'group_auto_whitelist',
+    'reason: auto-whitelist survives owner rate result');
+$check(merge_admit_reason('private_trusted', true, 'ok') === 'private_trusted',
+    'reason: policy reason survives ok rate result');
+$check(merge_admit_reason('', true, 'ok') === 'ok',
+    'reason: empty policy reason falls back to ok');
+$check(merge_admit_reason('', true, 'owner') === 'owner',
+    'reason: empty policy reason falls back to owner');
+$check(merge_admit_reason('group_addressed', false, 'cooldown') === 'cooldown',
+    'reason: rate denial replaces policy reason');
+
+// queue-token hash forms (7 cases)
+$token = 'queue-token-for-test';
+$tokenHash = hash('sha256', $token);
+$check(queue_token_hash_matches($tokenHash, $token), 'token: raw hex accepted');
+$check(queue_token_hash_matches('sha256:' . $tokenHash, $token),
+    'token: sha256: prefix accepted');
+$check(queue_token_hash_matches('SHA256:' . strtoupper($tokenHash), $token),
+    'token: uppercase prefix + hex accepted');
+$check(!queue_token_hash_matches($tokenHash, 'wrong-token'), 'token: wrong token rejected');
+$check(!queue_token_hash_matches('', $token), 'token: empty stored hash rejected');
+$check(!queue_token_hash_matches($tokenHash, ''), 'token: empty given token rejected');
+$_SERVER['HTTP_X_QUEUE_TOKEN'] = $token;
+$check(queue_token_ok(['queue_token_hash' => 'sha256:' . $tokenHash]),
+    'token: queue_token_ok accepts prefixed hash');
+unset($_SERVER['HTTP_X_QUEUE_TOKEN']);
+
+// docroot prefix logic (7 cases)
+$check(path_within_dir('/var/www/gw-data', '/var/www/gw') === false,
+    'path: sibling prefix is not inside');
+$check(path_within_dir('/var/www/gw/sub', '/var/www/gw') === true,
+    'path: child is inside');
+$check(path_within_dir('/var/www/gw', '/var/www/gw') === true,
+    'path: equal is inside');
+$check(path_within_dir('/var/www/gw/sub', '/var/www/gw/') === true,
+    'path: trailing slash on dir');
+$check(path_within_dir('/var/www', '/var/www/gw') === false,
+    'path: parent is not inside');
+$check(path_within_dir('/anything', '/') === true, 'path: root contains absolute');
+$check(path_within_dir('/var/www/gw/../gw-data', '/var/www/gw') === false,
+    'path: dotdot sibling is not inside');
+
+$total = count($cases) + $extra;
+echo $fail === 0 ? "ALL PASS ($total cases)\n" : "$fail FAILURES ($total cases)\n";
 exit($fail ? 1 : 0);

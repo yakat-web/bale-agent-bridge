@@ -133,7 +133,10 @@
 ۵. وب‌هوک را روی آن ست کن: متد `setWebhook` با
    `url=https://gw.example.com/bale-webhook.php?s=<webhook_secret>` — پارامتر
    راز دقیقاً `s` است (پارامترها به‌صورت فایل JSON با
-   `client/bale_api.py call`).
+   `client/bale_api.py call`). **هشدار لاگ دسترسی:** راز وب‌هوک در کوئری‌استرینگ
+   می‌رود و اگر فیلترش نکنی در access log وب‌سرور ثبت می‌شود. روی هاست، کوئری‌استرینگ
+   (یا دست‌کم پارامتر `s`) را برای این مسیر از لاگ حذف/مخدوش کن یا لاگ دسترسی این
+   مسیر را خاموش کن؛ لاگ‌های قبلی را حاوی راز بدان. جزئیات در deploy/README.md.
 ۶. سمت ایجنت: `?count=1` را چک کن، با `client/bale_queue.py` صف را بگیر
    (`BALE_QUEUE_URL` و `BALE_QUEUE_TOKEN`)، با `client/bale_api.py` جواب بده و
    تا آخرین `update_id` رسیدگی‌شده ack کن. هلپرهای اختیاری در `agent/`:
@@ -145,7 +148,10 @@
    مدیر). در حالت نیمه‌خصوصی یک بار خودت صدایش بزن تا گروه خودکار فعال شود؛
    پیام عادی (باید نادیده گرفته شود)، منشن، `/ask` و ریپلای را تست کن.
 
-کاربران Muse: فایل‌های `muse/bale_muse.py` و `muse/CONNECTOR.example.md`
+مسیر فوری به‌صورت پیش‌فرض با `client/bale_api.py` به Bot API وصل می‌شود
+(درون‌پردازه‌ای، بدون ساخت پروسه در هر پول). کاربران Muse باید
+`BALE_API_HELPER=../muse/bale_muse.py` را صریح ست کنند تا نسخه‌ی Secure Vault
+استفاده شود. کاربران Muse: فایل‌های `muse/bale_muse.py` و `muse/CONNECTOR.example.md`
 نسخه‌ی Secure Vault را نشان می‌دهند، با آن نکته‌ی مهم surrogate در آدرس (فقط
 به‌صورت یک بخش خام آدرس؛ quote یا پیشوند `bot` جایگزینی را می‌شکند و بله 404
 می‌دهد).

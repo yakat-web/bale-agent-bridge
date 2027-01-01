@@ -131,7 +131,12 @@ Fast lane (optional): 1 s poll → approval taps, typing, notifications
 5. Point the webhook at it: `setWebhook` with
    `url=https://gw.example.com/bale-webhook.php?s=<webhook_secret>` — the secret
    query parameter is exactly `s` (params as a JSON file via
-   `client/bale_api.py call`).
+   `client/bale_api.py call`). **Access-log warning:** the webhook secret
+   travels in the query string, so it lands in your web server's access log
+   unless you filter it. Configure the host to strip/redact the query string
+   (or at least the `s` parameter) from access logs for this path, or disable
+   access logging for it; treat existing logs as secret-bearing. See
+   deploy/README.md.
 6. Agent side: poll `?count=1`, fetch with `client/bale_queue.py`
    (`BALE_QUEUE_URL`, `BALE_QUEUE_TOKEN`), answer with `client/bale_api.py`,
    then ack up to the last `update_id` you handled. Optional helpers in
@@ -143,6 +148,9 @@ Fast lane (optional): 1 s poll → approval taps, typing, notifications
    add-admins). In `semi`, address it yourself once to auto-whitelist the
    group; test plain message (ignored), mention, `/ask`, and reply-to-bot.
 
+The fast lane talks to the Bot API through `client/bale_api.py` by default
+(in-process, no subprocess per poll). Muse users set
+`BALE_API_HELPER=../muse/bale_muse.py` so it uses the Secure-Vault variant.
 Muse users: `muse/bale_muse.py` + `muse/CONNECTOR.example.md` show the
 Secure-Vault variant, including the surrogate-in-URL gotcha (raw path segment
 only; quoting or a `bot` prefix breaks the swap and Bale returns 404).
@@ -223,9 +231,12 @@ Per-scenario uninstall: [deploy/README.md](deploy/README.md).
 
 ```bash
 php -l webhook/bale-webhook.php
-php tests/test_policy.php          # 31 policy cases: modes, co-owner, media, blocklist
-python3 -m unittest discover tests # approvals, history, chunking, allowlist,
-                                   # polling policy parity, console logic
+php tests/test_policy.php          # 65 cases: policy, rate limits, media,
+                                   # reason preservation, token hash, docroot
+php tests/test_webhook_integration.php # 14 HTTP endpoint cases (built-in server)
+python3 -m unittest discover tests # 77 tests: approvals, history, chunking,
+                                   # polling parity, console, fast lane, locking,
+                                   # no-redirect, host/CSP checks
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of the above on push/PR.

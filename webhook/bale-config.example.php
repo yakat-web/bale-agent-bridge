@@ -1,7 +1,8 @@
 <?php
 // Copy OUTSIDE the docroot as bale-config.php and fill in real values.
 // Never commit the real file. Generate secrets with: openssl rand -hex 32
-// queue_token_hash is hash('sha256', <queue token you keep agent-side>)
+// queue_token_hash is hash('sha256', <queue token you keep agent-side>),
+// i.e. the raw sha256 hex digest (an optional 'sha256:' prefix is accepted)
 return [
     'webhook_secret'   => 'CHANGE-ME-long-random-secret',
     'queue_token_hash' => 'CHANGE-ME-sha256-hex-of-queue-token',

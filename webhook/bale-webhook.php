@@ -1,7 +1,8 @@
 <?php
 // Bale webhook receiver + tiny queue. Deploy only with bale-config.php
 // (generated at deploy time, never committed) returning:
-//   ['webhook_secret' => '...', 'queue_token_hash' => 'sha256:...',
+//   ['webhook_secret' => '...',
+//    'queue_token_hash' => '<sha256 hex of the queue token>',
 //    'queue_file' => '/absolute/path/outside/docroot/queue.jsonl',
 //    'counter_file' => '/absolute/path/outside/docroot/counter.json',
 //    'state_file' => '/absolute/path/outside/docroot/state.json',
@@ -19,22 +20,167 @@
 // content is only returned to a caller presenting the queue token.
 // Queue-token endpoints: ?fetch=1, ?ack=1, ?access=1 (whitelist / co-owner /
 // allowed-user / block management), ?coowner=1 (activate a co-owner).
+// queue_token_hash is the raw sha256 hex digest; an optional 'sha256:'
+// prefix is also accepted for robustness (see queue_token_hash_matches()).
 
 declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
+// Lexically normalize a path (no filesystem access): forward slashes, no
+// trailing slash, '.'/'..' segments resolved. Pure, for unit tests.
+function normalize_path(string $path): string {
+    $path = str_replace('\\', '/', $path);
+    $isAbsolute = str_starts_with($path, '/');
+    $parts = [];
+    foreach (explode('/', $path) as $part) {
+        if ($part === '' || $part === '.') continue;
+        if ($part === '..') {
+            if ($parts !== [] && end($parts) !== '..') array_pop($parts);
+            elseif (!$isAbsolute) $parts[] = '..';
+            continue;
+        }
+        $parts[] = $part;
+    }
+    $normalized = implode('/', $parts);
+    if ($isAbsolute) $normalized = '/' . $normalized;
+    return $normalized === '' ? ($isAbsolute ? '/' : '.') : $normalized;
+}
+
+// True when $path is $dir itself or inside it. Separator-aware, so a
+// sibling sharing a name prefix (/var/www/gw-data vs /var/www/gw) is NOT
+// inside. Pure, for unit tests.
+function path_within_dir(string $path, string $dir): bool {
+    $path = normalize_path($path);
+    $dir = normalize_path($dir);
+    if ($path === $dir) return true;
+    if ($dir === '/') return str_starts_with($path, '/');
+    return str_starts_with($path, $dir . '/');
+}
+
+// Stored hash is the raw sha256 hex digest; an optional 'sha256:' prefix
+// (and either hex case) is accepted. Comparison stays constant-time.
+function queue_token_hash_matches(string $storedHash, string $given): bool {
+    $storedHash = trim($storedHash);
+    if (stripos($storedHash, 'sha256:') === 0) {
+        $storedHash = trim(substr($storedHash, 7));
+    }
+    return $given !== '' && $storedHash !== ''
+        && hash_equals(strtolower($storedHash), hash('sha256', $given));
+}
+
+// The queue record's admit_reason must keep the specific policy reason
+// (e.g. group_auto_whitelist, which the fast lane keys its notification
+// on); rate_ok()'s generic 'ok'/'owner' only fills an empty policy
+// reason, and a rate denial replaces it with the denial reason.
+function merge_admit_reason(string $policyReason, bool $rateAdmit, string $rateReason): string {
+    if (!$rateAdmit) return $rateReason;
+    return $policyReason !== '' ? $policyReason : $rateReason;
+}
+
+// --- Data-directory locking -------------------------------------------------
+// One dedicated lock file per data directory ('.bale-bridge.lock', opened
+// 'c', never renamed) guards every read-modify-write cycle over the
+// queue, counter and access-list files, so concurrent webhook / ack /
+// access requests cannot interleave. The lock is reentrant within a
+// request (depth counter), so nested helpers (rate_ok) cannot
+// self-deadlock. Handlers choose shared vs exclusive upfront; upgrading
+// a held shared lock is refused rather than risking an upgrade deadlock.
+// Lock ordering: the counter-directory lock is taken before the rate-state
+// lock when they differ, never the reverse. Handlers hold the lock until
+// they exit; PHP closing the handle at request end releases it.
+$GLOBALS['bale_data_locks'] = [];
+function data_lock_path(string $dataDir): string {
+    $real = realpath($dataDir);
+    $dir = $real !== false ? $real : rtrim($dataDir, '/\\');
+    if ($dir === '') $dir = '.';
+    return $dir . DIRECTORY_SEPARATOR . '.bale-bridge.lock';
+}
+function data_lock_acquire(string $dataDir, bool $exclusive): bool {
+    $path = data_lock_path($dataDir);
+    if (isset($GLOBALS['bale_data_locks'][$path])) {
+        $lock = &$GLOBALS['bale_data_locks'][$path];
+        if ($exclusive && !$lock['exclusive']) return false; // no upgrades
+        $lock['depth']++;
+        return true;
+    }
+    $fh = @fopen($path, 'c');
+    if ($fh === false) return false;
+    if (!flock($fh, $exclusive ? LOCK_EX : LOCK_SH)) { fclose($fh); return false; }
+    $GLOBALS['bale_data_locks'][$path] = ['handle' => $fh, 'depth' => 1,
+                                          'exclusive' => $exclusive];
+    return true;
+}
+function data_lock_release(string $dataDir): void {
+    $path = data_lock_path($dataDir);
+    if (!isset($GLOBALS['bale_data_locks'][$path])) return;
+    $lock = &$GLOBALS['bale_data_locks'][$path];
+    if (--$lock['depth'] > 0) return;
+    flock($lock['handle'], LOCK_UN);
+    fclose($lock['handle']);
+    unset($GLOBALS['bale_data_locks'][$path]);
+}
+// Writers fail closed when the data directory cannot be locked; readers
+// proceed unlocked (atomic renames still prevent torn reads) rather than
+// break the public count/fetch endpoints on a read-only data directory.
+function require_data_lock(string $dataDir, bool $exclusive): void {
+    if (data_lock_acquire($dataDir, $exclusive)) return;
+    if ($exclusive) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'data directory not lockable']);
+        exit;
+    }
+}
+
+// Write via a temp file in the same directory + rename, so readers never
+// see a torn file. Preserves the replaced file's permissions; new files
+// get the usual 0666 & ~umask. Callers hold the data lock.
+function atomic_write_file(string $file, string $contents): bool {
+    $dir = dirname($file);
+    $tmp = @tempnam($dir, '.bale-tmp-');
+    if ($tmp === false) return false;
+    $tmpDir = realpath(dirname($tmp));
+    $wantDir = realpath($dir);
+    if ($tmpDir === false || $wantDir === false || $tmpDir !== $wantDir) {
+        @unlink($tmp); // tempnam fell back to the system temp directory
+        return false;
+    }
+    $fh = @fopen($tmp, 'wb');
+    if ($fh === false) { @unlink($tmp); return false; }
+    $length = strlen($contents);
+    $offset = 0;
+    while ($offset < $length) {
+        $written = fwrite($fh, substr($contents, $offset));
+        if ($written === false || $written === 0) {
+            fclose($fh); @unlink($tmp); return false;
+        }
+        $offset += $written;
+    }
+    fflush($fh);
+    fclose($fh);
+    $perms = is_file($file) ? ((int) fileperms($file) & 0777)
+                            : (0666 & ~umask());
+    @chmod($tmp, $perms);
+    if (!@rename($tmp, $file)) { @unlink($tmp); return false; }
+    return true;
+}
+function write_json_file(string $file, $data): bool {
+    $json = json_encode($data);
+    return $json !== false && atomic_write_file($file, $json);
+}
+
 // Config and queue live OUTSIDE the docroot. Point BALE_BRIDGE_CONFIG at the
-// config file, or keep it at ../../bale-bridge-data/bale-config.php relative
-// to this file (e.g. receiver in public_html/gw.example.com/, data in
-// ~/bale-bridge-data/).
+// config file (tests/test_webhook_integration.php uses this override with a
+// temp config/data directory), or keep it at
+// ../../bale-bridge-data/bale-config.php relative to this file (e.g.
+// receiver in public_html/gw.example.com/, data in ~/bale-bridge-data/).
 $configPath = getenv('BALE_BRIDGE_CONFIG')
     ?: __DIR__ . '/../../bale-bridge-data/bale-config.php';
 $config = require $configPath;
 $queueFile = $config['queue_file'] ?? '';
 $counterFile = $config['counter_file'] ?? '';
 if ($queueFile === '' || $counterFile === ''
-    || strpos(realpath(dirname($queueFile)) ?: dirname($queueFile), __DIR__) === 0) {
+    || path_within_dir(realpath(dirname($queueFile)) ?: dirname($queueFile), __DIR__)) {
     http_response_code(500);
     echo json_encode(['ok' => false, 'error' => 'queue must live outside docroot']);
     exit;
@@ -46,13 +192,12 @@ function read_counter(string $file): array {
     return is_array($data) ? $data + ['pending' => 0, 'last_update_id' => 0]
                            : ['pending' => 0, 'last_update_id' => 0];
 }
-function write_counter(string $file, array $counter): void {
-    file_put_contents($file, json_encode($counter), LOCK_EX);
+function write_counter(string $file, array $counter): bool {
+    return write_json_file($file, $counter);
 }
 function queue_token_ok(array $config): bool {
-    $given = $_SERVER['HTTP_X_QUEUE_TOKEN'] ?? '';
-    $hash = $config['queue_token_hash'] ?? '';
-    return $given !== '' && $hash !== '' && hash_equals($hash, hash('sha256', $given));
+    return queue_token_hash_matches((string) ($config['queue_token_hash'] ?? ''),
+                                    (string) ($_SERVER['HTTP_X_QUEUE_TOKEN'] ?? ''));
 }
 
 // Extract media metadata from a message, or null for plain text.
@@ -185,11 +330,14 @@ function rate_ok(array $config, int $senderId, bool $isOwner): array {
     $stateFile = $config['state_file'] ?? '';
     if ($stateFile === '') return [false, 'no_state_file'];
     $now = time();
-    $today = date('Y-m-d', $now);
-    $fh = fopen($stateFile, 'c+');
-    if ($fh === false) return [false, 'state_unwritable'];
-    flock($fh, LOCK_EX);
-    $state = json_decode((string) stream_get_contents($fh), true);
+    $today = gmdate('Y-m-d', $now); // UTC day bucket, host timezone aside
+    // Full read-modify-write under the data lock (reentrant when the
+    // webhook handler already holds it for the same directory).
+    if (!data_lock_acquire(dirname($stateFile), true)) {
+        return [false, 'state_unwritable'];
+    }
+    $state = is_file($stateFile)
+        ? json_decode((string) file_get_contents($stateFile), true) : null;
     if (!is_array($state) || ($state['day'] ?? '') !== $today) {
         $state = ['day' => $today, 'users' => [], 'global_day' => 0,
                   'burst' => [], 'paused_until' => 0];
@@ -215,9 +363,9 @@ function rate_ok(array $config, int $senderId, bool $isOwner): array {
             $state['burst'] = [];
         }
     }
-    ftruncate($fh, 0); rewind($fh);
-    fwrite($fh, json_encode($state));
-    flock($fh, LOCK_UN); fclose($fh);
+    $written = write_json_file($stateFile, $state);
+    data_lock_release(dirname($stateFile));
+    if (!$written) return [false, 'state_unwritable'];
     return [$reason === 'ok', $reason];
 }
 
@@ -236,6 +384,7 @@ if ($method === 'GET' && isset($_GET['count'])) {
 // Authenticated fetch of queued updates.
 if ($method === 'GET' && isset($_GET['fetch'])) {
     if (!queue_token_ok($config)) { http_response_code(403); echo '{"ok":false}'; exit; }
+    require_data_lock(dirname($counterFile), false);
     $lines = is_file($queueFile) ? file($queueFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
     $items = array_values(array_filter(array_map(
         fn($line) => json_decode($line, true), $lines ?: [])));
@@ -257,17 +406,23 @@ if ($method === 'POST' && isset($_GET['ack'])) {
     if (!queue_token_ok($config)) { http_response_code(403); echo '{"ok":false}'; exit; }
     $body = json_decode((string) file_get_contents('php://input'), true);
     $upto = (int) ($body['upto_update_id'] ?? 0);
-    $fh = fopen($queueFile, 'c+');
-    flock($fh, LOCK_EX);
+    // Exclusive data lock: the queue rewrite and the counter update are
+    // mutually exclusive with webhook appends (same lock), so an append
+    // can neither be lost by the rewrite nor double-counted in pending.
+    require_data_lock(dirname($counterFile), true);
     $kept = [];
-    while (($line = fgets($fh)) !== false) {
+    $lines = is_file($queueFile) ? file($queueFile, FILE_IGNORE_NEW_LINES) : [];
+    foreach ($lines ?: [] as $line) {
+        if (trim($line) === '') continue;
         $item = json_decode(trim($line), true);
         $uid = (int) ($item['update']['update_id'] ?? 0);
         if ($uid > $upto) $kept[] = trim($line);
     }
-    ftruncate($fh, 0); rewind($fh);
-    foreach ($kept as $line) fwrite($fh, $line . "\n");
-    flock($fh, LOCK_UN); fclose($fh);
+    $rewritten = atomic_write_file($queueFile,
+        $kept === [] ? '' : implode("\n", $kept) . "\n");
+    if (!$rewritten) {
+        http_response_code(500); echo '{"ok":false}'; exit;
+    }
     $counter = read_counter($counterFile);
     $counter['pending'] = count($kept);
     write_counter($counterFile, $counter);
@@ -281,11 +436,12 @@ if ($method === 'POST' && isset($_GET['coowner'])) {
     $body = json_decode((string) file_get_contents('php://input'), true);
     $uid = (int) ($body['user_id'] ?? 0);
     if ($uid <= 0) { http_response_code(400); echo '{"ok":false}'; exit; }
+    require_data_lock(dirname($counterFile), true);
     $coFile = dirname($counterFile) . '/co-owners.json';
     $co = is_file($coFile) ? json_decode((string) file_get_contents($coFile), true) : [];
     if (!is_array($co)) $co = [];
     $co = array_values(array_unique(array_merge(array_map('intval', $co), [$uid])));
-    file_put_contents($coFile, json_encode($co), LOCK_EX);
+    write_json_file($coFile, $co);
     echo json_encode(['ok' => true, 'co_owners' => $co]);
     exit;
 }
@@ -294,6 +450,9 @@ if ($method === 'POST' && isset($_GET['coowner'])) {
 if (isset($_GET['access'])) {
     if (!queue_token_ok($config)) { http_response_code(403); echo '{"ok":false}'; exit; }
     $dir = dirname($counterFile);
+    // POST edits are a full read-modify-write under the exclusive lock;
+    // GET reads a consistent snapshot under the shared lock.
+    require_data_lock($dir, $method === 'POST');
     $autoFile = $config['auto_file'] ?? ($dir . '/auto-chats.json');
     $coFile = $dir . '/co-owners.json';
     $readList = function($f) { $v = is_file($f) ? json_decode((string) file_get_contents($f), true) : []; return is_array($v) ? array_values(array_map('intval', $v)) : []; };
@@ -305,12 +464,12 @@ if (isset($_GET['access'])) {
             $list = $readList($autoFile);
             $list = $action === 'whitelist_add' ? array_values(array_unique(array_merge($list, [$id])))
                                                 : array_values(array_diff($list, [$id]));
-            file_put_contents($autoFile, json_encode($list), LOCK_EX);
+            write_json_file($autoFile, $list);
         } elseif ($action === 'coowner_add' || $action === 'coowner_remove') {
             $list = $readList($coFile);
             $list = $action === 'coowner_add' ? array_values(array_unique(array_merge($list, [$id])))
                                               : array_values(array_diff($list, [$id]));
-            file_put_contents($coFile, json_encode($list), LOCK_EX);
+            write_json_file($coFile, $list);
             if ($action === 'coowner_add') {
                 $counter = read_counter($counterFile);
                 if (isset($counter['pending_users'][(string) $id])) {
@@ -323,7 +482,7 @@ if (isset($_GET['access'])) {
             $list = $readList($allowedFile);
             $list = $action === 'allowed_add' ? array_values(array_unique(array_merge($list, [$id])))
                                               : array_values(array_diff($list, [$id]));
-            file_put_contents($allowedFile, json_encode($list), LOCK_EX);
+            write_json_file($allowedFile, $list);
             if ($action === 'allowed_add') {
                 $counter = read_counter($counterFile);
                 if (isset($counter['pending_users'][(string) $id])) {
@@ -340,7 +499,7 @@ if (isset($_GET['access'])) {
             $list = str_starts_with($action, 'block_') ? array_values(array_unique(array_merge($list, [$id])))
                                                        : array_values(array_diff($list, [$id]));
             $blocked[$key] = $list;
-            file_put_contents($blockedFile, json_encode($blocked), LOCK_EX);
+            write_json_file($blockedFile, $blocked);
         } else { http_response_code(400); echo '{"ok":false}'; exit; }
     }
     $counter = read_counter($counterFile);
@@ -351,7 +510,7 @@ if (isset($_GET['access'])) {
         'owner_id' => (int) ($config['owner_id'] ?? 0),
         'allowed_chats' => array_values(array_map('intval', $config['allowed_chats'] ?? [])),
         'whitelisted_chats' => $readList($autoFile),
-        'co_owners' => $readList($coFile),
+        'co_owners' => array_values(array_unique(array_merge(array_map('intval', $config['co_owner_ids'] ?? []), $readList($coFile)))),
         'allowed_users' => array_values(array_unique(array_merge(array_map('intval', $config['allowed_users'] ?? []), $readList($dir . '/allowed-users.json')))),
         'seen_groups' => $counter['seen_groups'] ?? [],
         'pending_users' => $counter['pending_users'] ?? [],
@@ -375,6 +534,9 @@ if ($method === 'POST') {
     if (!is_array($update) || !isset($update['update_id'])) {
         http_response_code(400); echo '{"ok":false}'; exit;
     }
+    // Exclusive data lock for the whole dedupe -> policy -> queue-append
+    // -> counter cycle, mutually exclusive with ack/access edits.
+    require_data_lock(dirname($counterFile), true);
     $counter = read_counter($counterFile);
     // Exact-id dedupe (Bale retries): a max-id check would drop a real
     // update arriving after a synthetic/high test id.
@@ -424,9 +586,13 @@ if ($method === 'POST') {
     if ($admit && $reason === 'group_auto_whitelist') {
         $autoChatId = (int) ($update['message']['chat']['id'] ?? 0);
         $auto = array_values(array_unique(array_merge($config['auto_chats'] ?? [], [$autoChatId])));
-        file_put_contents($autoFile, json_encode($auto), LOCK_EX);
+        write_json_file($autoFile, $auto);
     }
-    if ($admit) [$admit, $reason] = rate_ok($config, $senderId, $isOwner);
+    if ($admit) {
+        [$rateAdmit, $rateReason] = rate_ok($config, $senderId, $isOwner);
+        $reason = merge_admit_reason($reason, $rateAdmit, $rateReason);
+        $admit = $rateAdmit;
+    }
     if (!$admit && $reason === 'private_stranger') {
         // Remember id/username only so the owner can activate a known person.
         $from = $update['message']['from'] ?? [];
@@ -448,7 +614,17 @@ if ($method === 'POST') {
                            'is_owner' => $isOwner, 'media' => $media,
                            'update' => $update],
                           JSON_UNESCAPED_UNICODE);
-    file_put_contents($queueFile, $record . "\n", FILE_APPEND | LOCK_EX);
+    // Append under the data lock already held (same lock as ack's
+    // rewrite); flock on the queue file itself is kept for any external
+    // LOCK_EX appenders.
+    $queueLine = $record . "\n";
+    $queueFh = @fopen($queueFile, 'ab');
+    $appended = $queueFh !== false && flock($queueFh, LOCK_EX)
+        && fwrite($queueFh, $queueLine) === strlen($queueLine) && fflush($queueFh);
+    if ($queueFh !== false) { flock($queueFh, LOCK_UN); fclose($queueFh); }
+    if (!$appended) {
+        http_response_code(500); echo '{"ok":false}'; exit;
+    }
     $counter['pending'] = (int) $counter['pending'] + 1;
     write_counter($counterFile, $counter);
     echo '{"ok":true}';
