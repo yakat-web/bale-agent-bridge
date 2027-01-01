@@ -13,8 +13,11 @@ jobs:
           php -l webhook/bale-webhook.php
           php -l webhook/bale-config.example.php
           php -l tests/test_policy.php
+          php -l tests/test_webhook_integration.php
       - name: Policy tests
         run: php tests/test_policy.php
+      - name: Webhook integration tests
+        run: php tests/test_webhook_integration.php
       - name: Python compile + unit tests
         run: |
           python3 -m py_compile client/bale_api.py client/bale_queue.py \
